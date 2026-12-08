@@ -230,12 +230,12 @@ static int copy_entry(const char *path, const struct stat *info, int type,
 static int populate(int index, const struct partition *part, const char *source)
 {
     char volume[] = {(char)('0' + index), ':', '\0'};
-    MKFS_PARM options = {.fmt = FM_FAT, .n_fat = 2};
-    if (index == 1) {
-        options.au_size = 4096;
-    } else if (part->length >= 512 * 2048) {
-        options.fmt = FM_FAT32;
-        options.au_size = 4096;
+    MKFS_PARM options = {
+        .fmt = index == 0 ? FM_FAT32 : FM_FAT,
+        .n_fat = 2,
+        .au_size = 4096
+    };
+    if (index == 0) {
         for (LBA_t limit = 8 * 1024 * 2048; part->length >= limit; limit *= 2) {
             options.au_size *= 2;
             if (options.au_size == 32768)
@@ -244,7 +244,19 @@ static int populate(int index, const struct partition *part, const char *source)
     }
 
     BYTE work[64 * 1024];
-    if (check_fat(f_mkfs(volume, &options, work, sizeof work), "Formatting", volume) < 0)
+    FRESULT result;
+    for (;;) {
+        result = f_mkfs(volume, &options, work, sizeof work);
+        if (index != 0 || result != FR_MKFS_ABORTED || options.au_size == SECTOR_SIZE)
+            break;
+        /* Smaller clusters let smaller volumes meet the FAT32 cluster minimum. */
+        options.au_size /= 2;
+    }
+    if (index == 0 && result == FR_MKFS_ABORTED) {
+        fprintf(stderr, "Partition 1 is too small for FAT32. Increase the image size.\n");
+        return -1;
+    }
+    if (check_fat(result, "Formatting", volume) < 0)
         return -1;
 
     FATFS filesystem;

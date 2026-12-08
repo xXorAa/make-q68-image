@@ -20,10 +20,10 @@ program and access to the input directories and output path.
 `DIRECTORY` supplies the files and subdirectories for the first partition.
 With `DIRECTORY2`, the program adds a FAT16 partition of about 189 MiB at
 the end of the image and copies the second directory into it. The first
-partition uses FAT32 at volumes of 512 MiB or larger and FAT12 or FAT16
-for smaller volumes. The first partition starts at sector 2048. FatFs sets
-each MBR partition type to match its filesystem, including `0x0c` for FAT32 LBA
-and `0x06` for the second FAT16 partition.
+partition always uses FAT32 and starts at sector 2048. With whole-MiB sizes,
+the minimum image size is `34M` for one partition or `223M` for two partitions.
+These minimums may need to be increased to fit the input files. The MBR uses
+`0x0c` for FAT32 LBA and `0x06` for the second FAT16 partition.
 
 Use FAT-compatible names and regular files, typically `QXL.WIN` or
 `QWLA.WIN`. The builder preserves file contents and supports UTF-8 long
