@@ -2,14 +2,22 @@
 #include "diskio.h"
 
 #include <errno.h>
-#include <ftw.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
+#ifdef _WIN32
+#include "windows-files.h"
+
+#include <io.h>
+typedef wchar_t host_char;
+#else
+#include <ftw.h>
+#include <sys/stat.h>
 #include <unistd.h>
+typedef char host_char;
+#endif
 
 enum {
     FIRST_SECTOR = 2048,
@@ -26,6 +34,7 @@ struct partition {
 
 PARTITION VolToPart[FF_VOLUMES] = {{0, 1}, {0, 2}};
 
+#ifndef _WIN32
 static struct {
     size_t root_length;
     char drive;
@@ -33,6 +42,7 @@ static struct {
     struct stat previous;
     int has_previous;
 } copy_context;
+#endif
 
 static int parse_size(const char *input, uint64_t *size)
 {
@@ -124,14 +134,8 @@ static int check_fat(FRESULT result, const char *operation, const char *path)
     return -1;
 }
 
-static int copy_file(const char *source, const char *destination)
+static int copy_file(FILE *input, const char *destination)
 {
-    FILE *input = fopen(source, "rb");
-    if (!input) {
-        perror(source);
-        return -1;
-    }
-
     FIL output;
     int status = check_fat(f_open(&output, destination, FA_WRITE | FA_CREATE_NEW),
                            "Creating", destination);
@@ -151,29 +155,56 @@ static int copy_file(const char *source, const char *destination)
             }
         }
         if (ferror(input)) {
-            perror(source);
+            fprintf(stderr, "Cannot read source for %s: %s\n", destination, strerror(errno));
             status = -1;
         }
         if (check_fat(f_close(&output), "Closing", destination) < 0)
             status = -1;
     }
-    fclose(input);
     return status;
 }
 
 static int copy_time(const char *path, time_t modified)
 {
-    struct tm date;
-    if (!localtime_r(&modified, &date) || date.tm_year < 80 || date.tm_year > 207)
+    const struct tm *date = localtime(&modified);
+    if (!date || date->tm_year < 80 || date->tm_year > 207)
         return 0;
 
     FILINFO info = {
-        .fdate = (date.tm_year - 80) << 9 | (date.tm_mon + 1) << 5 | date.tm_mday,
-        .ftime = date.tm_hour << 11 | date.tm_min << 5 | date.tm_sec / 2
+        .fdate = (date->tm_year - 80) << 9 | (date->tm_mon + 1) << 5 | date->tm_mday,
+        .ftime = date->tm_hour << 11 | date->tm_min << 5 | date->tm_sec / 2
     };
     return check_fat(f_utime(path, &info), "Setting modification time on", path);
 }
 
+static int copy_to_fat(const char *relative, char drive, FILE *input, time_t modified)
+{
+    const char *name = strrchr(relative, '/');
+    name = name ? name + 1 : relative;
+    char last = name[strlen(name) - 1];
+    if (last == '.' || last == ' ' || strchr(name, '\\')) {
+        fprintf(stderr, "Filename cannot be represented on FAT: %s\n", relative);
+        return -1;
+    }
+
+    char *destination = malloc(strlen(relative) + sizeof "0:/");
+    if (!destination) {
+        perror("Allocating destination path");
+        return -1;
+    }
+    sprintf(destination, "%c:/%s", drive, relative);
+
+    int status = input
+        ? copy_file(input, destination)
+        : check_fat(f_mkdir(destination), "Creating directory", destination);
+    if (status == 0)
+        status = copy_time(destination, modified);
+
+    free(destination);
+    return status;
+}
+
+#ifndef _WIN32
 static int same_file(const struct stat *left, const struct stat *right)
 {
     return left->st_dev == right->st_dev && left->st_ino == right->st_ino;
@@ -200,34 +231,26 @@ static int copy_entry(const char *path, const struct stat *info, int type,
         return -1;
     }
 
-    const char *name = path + entry->base;
-    char last = name[strlen(name) - 1];
-    if (last == '.' || last == ' ' || strchr(name, '\\')) {
-        fprintf(stderr, "Filename cannot be represented on FAT: %s\n", path);
-        return -1;
-    }
-
     const char *relative = path + copy_context.root_length;
     if (*relative == '/')
         ++relative;
-    char *destination = malloc(strlen(relative) + sizeof "0:/");
-    if (!destination) {
-        perror("Allocating destination path");
-        return -1;
+
+    FILE *input = NULL;
+    if (type == FTW_F) {
+        input = fopen(path, "rb");
+        if (!input) {
+            perror(path);
+            return -1;
+        }
     }
-    sprintf(destination, "%c:/%s", copy_context.drive, relative);
-
-    int status = type == FTW_D
-        ? check_fat(f_mkdir(destination), "Creating directory", destination)
-        : copy_file(path, destination);
-    if (status == 0)
-        status = copy_time(destination, info->st_mtime);
-
-    free(destination);
+    int status = copy_to_fat(relative, copy_context.drive, input, info->st_mtime);
+    if (input)
+        fclose(input);
     return status;
 }
+#endif
 
-static int populate(int index, const struct partition *part, const char *source)
+static int populate(int index, const struct partition *part, const host_char *source)
 {
     char volume[] = {(char)('0' + index), ':', '\0'};
     MKFS_PARM options = {
@@ -262,6 +285,11 @@ static int populate(int index, const struct partition *part, const char *source)
     FATFS filesystem;
     int status = check_fat(f_mount(&filesystem, volume, 1), "Mounting", volume);
     if (status == 0) {
+#ifdef _WIN32
+        status = windows_copy_directory(source, volume[0], copy_to_fat);
+        if (status != 0)
+            fprintf(stderr, "Could not finish copying to partition %d\n", index + 1);
+#else
         copy_context.root_length = strlen(source);
         copy_context.drive = volume[0];
         errno = 0;
@@ -269,14 +297,15 @@ static int populate(int index, const struct partition *part, const char *source)
         if (status != 0)
             fprintf(stderr, "Could not finish copying %s to partition %d\n",
                     source, index + 1);
+#endif
     }
     if (check_fat(f_unmount(volume), "Unmounting", volume) < 0)
         status = -1;
     return status;
 }
 
-static int create_image(const char *output, uint64_t bytes, LBA_t sectors,
-                        const char *sources[], int count)
+static int create_image(const host_char *output, uint64_t bytes, LBA_t sectors,
+                        const host_char *sources[], int count)
 {
     struct partition partitions[2] = {{FIRST_SECTOR, sectors - FIRST_SECTOR}};
     if (count == 2) {
@@ -285,6 +314,13 @@ static int create_image(const char *output, uint64_t bytes, LBA_t sectors,
         partitions[1] = (struct partition){last_first + 1, TAIL_SECTORS - 1};
     }
 
+#ifdef _WIN32
+    wchar_t *temporary;
+    int fd = windows_create_temporary(output, bytes, &temporary);
+    if (fd < 0)
+        return -1;
+    int status = -1;
+#else
     const char *separator = strrchr(output, '/');
     size_t directory_length = separator ? (size_t)(separator - output) + 1 : 0;
     static const char template[] = ".q68-image.XXXXXX";
@@ -310,6 +346,7 @@ static int create_image(const char *output, uint64_t bytes, LBA_t sectors,
         goto finish;
     }
 
+#endif
     image_disk_attach(fd, sectors);
     if (write_mbr(partitions, count) < 0)
         goto finish;
@@ -325,6 +362,13 @@ static int create_image(const char *output, uint64_t bytes, LBA_t sectors,
 finish:
     if (image_disk_error())
         fprintf(stderr, "Image I/O failed: %s\n", strerror(image_disk_error()));
+#ifdef _WIN32
+    if (_close(fd) < 0) {
+        perror("Closing temporary image");
+        status = -1;
+    }
+    status = windows_finish_image(temporary, output, status);
+#else
     if (close(fd) < 0) {
         perror(temporary);
         status = -1;
@@ -335,30 +379,62 @@ finish:
     }
     if (status != 0)
         unlink(temporary);
+#endif
     free(temporary);
     return status;
 }
 
+#ifdef _WIN32
+int wmain(int argc, wchar_t **argv)
+#else
 int main(int argc, char **argv)
+#endif
 {
     if (argc != 4 && argc != 5) {
+#ifdef _WIN32
+        fprintf(stderr, "Usage: make-q68-image <SIZE> <IMAGE> <DIRECTORY> [DIRECTORY2]\n");
+#else
         fprintf(stderr, "Usage: %s <SIZE> <IMAGE> <DIRECTORY> [DIRECTORY2]\n", argv[0]);
+#endif
         return EXIT_FAILURE;
     }
 
+#ifdef _WIN32
+    char *size = windows_utf8(argv[1]);
+    if (!size)
+        return EXIT_FAILURE;
+#else
+    const char *size = argv[1];
+#endif
     uint64_t bytes;
     int count = argc - 3;
     uint64_t minimum = FIRST_SECTOR + 128 + (count == 2 ? TAIL_SECTORS : 0);
-    if (parse_size(argv[1], &bytes) < 0 || bytes / SECTOR_SIZE < minimum
-        || bytes / SECTOR_SIZE > UINT32_MAX) {
-        fprintf(stderr, "Invalid image size for %d partition(s): %s\n", count, argv[1]);
+    int valid_size = parse_size(size, &bytes) == 0 && bytes / SECTOR_SIZE >= minimum
+        && bytes / SECTOR_SIZE <= UINT32_MAX;
+    if (!valid_size)
+        fprintf(stderr, "Invalid image size for %d partition(s): %s\n", count, size);
+#ifdef _WIN32
+    free(size);
+#endif
+    if (!valid_size)
         return EXIT_FAILURE;
-    }
 
-    char *directories[2] = {NULL};
-    const char *sources[2];
+    host_char *directories[2] = {NULL};
+    const host_char *sources[2];
     int status = EXIT_FAILURE;
+#ifdef _WIN32
+    wchar_t *output = windows_absolute_path(argv[2]);
+    if (!output)
+        goto finish;
+#else
+    const char *output = argv[2];
+#endif
     for (int index = 0; index < count; ++index) {
+#ifdef _WIN32
+        directories[index] = windows_source_directory(argv[index + 3]);
+        if (!directories[index])
+            goto finish;
+#else
         directories[index] = realpath(argv[index + 3], NULL);
         if (!directories[index]) {
             perror(argv[index + 3]);
@@ -373,12 +449,16 @@ int main(int argc, char **argv)
             fprintf(stderr, "Source is not a directory: %s\n", directories[index]);
             goto finish;
         }
+#endif
         sources[index] = directories[index];
     }
 
-    if (create_image(argv[2], bytes, (LBA_t)(bytes / SECTOR_SIZE), sources, count) == 0)
+    if (create_image(output, bytes, (LBA_t)(bytes / SECTOR_SIZE), sources, count) == 0)
         status = EXIT_SUCCESS;
 finish:
+#ifdef _WIN32
+    free(output);
+#endif
     for (int index = 0; index < count; ++index)
         free(directories[index]);
     return status;
